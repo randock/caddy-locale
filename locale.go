@@ -24,14 +24,10 @@ type Locale struct {
 	AvailableLocales []string `json:"available_locales,omitempty"`
 
 	// Aliases maps a language that is not available to the available language
-	// its speakers read: a regional language to the language of its country
-	// (ca -> es, fy -> nl). An aliased language counts as that language, at
-	// its own place in the visitor's preferences.
-	//
-	// The matcher has fallbacks of its own for some of them (gl -> es), but
-	// those only win when nothing else in the header is available, and
-	// browsers in a regional language append English by default (Firefox
-	// sends `gl,en-US;q=0.7,en;q=0.3`), so those visitors got English.
+	// its speakers most likely read: a regional language to the language of
+	// its country (ca -> es). It is the last resort before the default: any
+	// other language in the header that is available wins, whatever its place,
+	// because the visitor asked for that one and the alias is a guess.
 	Aliases map[string]string `json:"aliases,omitempty"`
 
 	// Matcher is used to match the best available language
@@ -148,25 +144,26 @@ func makeCleanTag(tag language.Tag) language.Tag {
 	return language.Make(base.String())
 }
 
-// match returns the available locale that best fits an Accept-Language header:
-// language.MatchStrings, with the aliased languages replaced first.
+// match returns the available locale that best fits an Accept-Language header.
+// The aliases only count when no language in the header is available.
 func (m Locale) match(acceptLang string) language.Tag {
-	desired, _, err := language.ParseAcceptLanguage(acceptLang)
-	if err == nil {
-		for i, tag := range desired {
-			base, _ := tag.Base()
-			if alias, ok := m.aliases[base]; ok {
-				desired[i] = alias
-			}
-		}
+	// On a malformed header there is nothing to match, so it gets the default.
+	desired, _, _ := language.ParseAcceptLanguage(acceptLang)
 
-		if tag, _, confidence := m.matcher.Match(desired...); confidence != language.No {
+	tag, _, confidence := m.matcher.Match(desired...)
+	if confidence != language.No {
+		return tag
+	}
+
+	for _, want := range desired {
+		base, _ := want.Base()
+		if alias, ok := m.aliases[base]; ok {
+			tag, _, _ = m.matcher.Match(alias)
 			return tag
 		}
 	}
 
-	// Nothing in the header is available: the first locale is the default.
-	tag, _, _ := m.matcher.Match()
+	// Without a match the matcher returns the first locale, the default.
 	return tag
 }
 
