@@ -23,8 +23,18 @@ type Locale struct {
 	// AvailableLocales contains the list of supported locales
 	AvailableLocales []string `json:"available_locales,omitempty"`
 
+	// Aliases maps a language that is not available to the available language
+	// its speakers most likely read: a regional language to the language of
+	// its country (ca -> es). It is the last resort before the default: any
+	// other language in the header that is available wins, whatever its place,
+	// because the visitor asked for that one and the alias is a guess.
+	Aliases map[string]string `json:"aliases,omitempty"`
+
 	// Matcher is used to match the best available language
 	matcher language.Matcher
+
+	// aliases is Aliases, parsed
+	aliases map[language.Base]language.Tag
 
 	logger *zap.Logger
 }
@@ -43,6 +53,7 @@ func (m *Locale) Provision(ctx caddy.Context) error {
 
 	// Convert available locales to language tags
 	var tags []language.Tag
+	available := make(map[language.Base]bool)
 	for _, loc := range m.AvailableLocales {
 		// Try to parse as a simple language code first
 		tag := language.Make(loc)
@@ -57,6 +68,33 @@ func (m *Locale) Provision(ctx caddy.Context) error {
 		// Create a clean tag for consistency
 		cleanTag := makeCleanTag(tag)
 		tags = append(tags, cleanTag)
+
+		base, _ := cleanTag.Base()
+		available[base] = true
+	}
+
+	m.aliases = make(map[language.Base]language.Tag, len(m.Aliases))
+	for from, to := range m.Aliases {
+		fromBase, err := language.ParseBase(from)
+		if err != nil {
+			return fmt.Errorf("invalid alias language %q: %v", from, err)
+		}
+		toBase, err := language.ParseBase(to)
+		if err != nil {
+			return fmt.Errorf("invalid alias language %q: %v", to, err)
+		}
+		if available[fromBase] {
+			return fmt.Errorf("alias %q -> %q: %q is an available locale", from, to, from)
+		}
+		if !available[toBase] {
+			return fmt.Errorf("alias %q -> %q: %q is not an available locale", from, to, to)
+		}
+
+		toTag, err := language.Compose(toBase)
+		if err != nil {
+			return fmt.Errorf("invalid alias language %q: %v", to, err)
+		}
+		m.aliases[fromBase] = toTag
 	}
 
 	// Create a matcher for the available languages
@@ -106,22 +144,41 @@ func makeCleanTag(tag language.Tag) language.Tag {
 	return language.Make(base.String())
 }
 
+// match returns the available locale that best fits an Accept-Language header.
+// The aliases only count when no language in the header is available.
+func (m Locale) match(acceptLang string) language.Tag {
+	// On a malformed header there is nothing to match, so it gets the default.
+	desired, _, _ := language.ParseAcceptLanguage(acceptLang)
+
+	tag, _, confidence := m.matcher.Match(desired...)
+	if confidence != language.No {
+		return tag
+	}
+
+	for _, want := range desired {
+		base, _ := want.Base()
+		if alias, ok := m.aliases[base]; ok {
+			tag, _, _ = m.matcher.Match(alias)
+			return tag
+		}
+	}
+
+	// Without a match the matcher returns the first locale, the default.
+	return tag
+}
+
 // ServeHTTP implements caddyhttp.MiddlewareHandler.
 func (m Locale) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	// Get Accept-Language header
 	acceptLang := r.Header.Get("Accept-Language")
 
-	// Parse the preferred languages - the matcher will automatically handle fallbacks
-	tag, confidence := language.MatchStrings(m.matcher, acceptLang)
-
 	// Create a clean language tag
-	cleanTag := makeCleanTag(tag)
+	cleanTag := makeCleanTag(m.match(acceptLang))
 
 	// Log the language matching details
 	m.logger.Debug("language matching",
 		zap.String("accept_language", acceptLang),
-		zap.String("best_match", cleanTag.String()),
-		zap.Int("confidence", int(confidence)))
+		zap.String("best_match", cleanTag.String()))
 
 	// Store the selected locale, in lowercase, on the replacer the request
 	// already carries. Installing a fresh replacer here would drop every
@@ -139,7 +196,11 @@ func (m Locale) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp
 	return next.ServeHTTP(w, r)
 }
 
-// UnmarshalCaddyfile implements caddyfile.Unmarshaler.
+// UnmarshalCaddyfile implements caddyfile.Unmarshaler. Syntax:
+//
+//	locale <locales> {
+//		alias <available language> <languages...>
+//	}
 func (m *Locale) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	for d.Next() {
 		// Parse available_locales argument
@@ -156,6 +217,27 @@ func (m *Locale) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 
 		if d.NextArg() {
 			return d.ArgErr()
+		}
+
+		for nesting := d.Nesting(); d.NextBlock(nesting); {
+			switch d.Val() {
+			case "alias":
+				args := d.RemainingArgs()
+				if len(args) < 2 {
+					return d.ArgErr()
+				}
+				if m.Aliases == nil {
+					m.Aliases = make(map[string]string)
+				}
+				for _, from := range args[1:] {
+					if _, ok := m.Aliases[from]; ok {
+						return d.Errf("language %q is aliased twice", from)
+					}
+					m.Aliases[from] = args[0]
+				}
+			default:
+				return d.Errf("unrecognized subdirective %q", d.Val())
+			}
 		}
 	}
 	return nil
